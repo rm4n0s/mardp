@@ -42,6 +42,9 @@ type fakeVT struct {
 	isStale      bool
 	repeats      int
 	repeatStatus int
+	// onRepeat runs in repeat, as VideoToolbox's output of the frame it
+	// encodes may.
+	onRepeat func()
 }
 
 func (f *fakeVT) create(cfg config, enc *Encoder) (session, *createFailure) {
@@ -76,6 +79,9 @@ func (f *fakeVT) close() {
 }
 
 func (f *fakeVT) repeat() int {
+	if f.onRepeat != nil {
+		f.onRepeat()
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.repeatStatus == 0 {

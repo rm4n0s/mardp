@@ -171,3 +171,86 @@ func TestRemmina(t *testing.T) {
 		})
 	}
 }
+
+// remminaPathScript connects Remmina in the guest to addr with colordepth
+// and no sound for ten seconds, under a virtual X display.
+func remminaPathScript(addr string, port int, colordepth string) string {
+	return fmt.Sprintf(`set -u
+D=%[1]s; rm -rf "$D"; mkdir -p "$D"; cd "$D"; export HOME="$D" XDG_RUNTIME_DIR="$D/run"
+mkdir -p "$XDG_RUNTIME_DIR"; chmod 700 "$XDG_RUNTIME_DIR"
+cat >mardp.remmina <<PROFILE
+[remmina]
+name=mardp
+protocol=RDP
+server=%[2]s:%[3]d
+username=%[4]s
+colordepth=%[6]s
+sound=off
+cert_ignore=1
+window_maximize=0
+viewmode=1
+PROFILE
+R=; Xvfb :98 -screen 0 1280x1024x24 -nolisten tcp >xvfb.log 2>&1 & X=$!
+trap 'kill $X 2>/dev/null' EXIT
+export DISPLAY=:98
+i=0; while ! xdotool getdisplaygeometry >/dev/null 2>&1; do i=$((i+1)); [ $i -gt 100 ] && break; sleep 0.1; done
+cat >session.sh <<'SESSION'
+printf '%%s\n' "$1" | remmina --update-profile mardp.remmina --set-option password >update.log 2>&1
+timeout 30 remmina -c "$PWD/mardp.remmina" >remmina.log 2>&1 & R=$!
+sleep 10
+kill $R 2>/dev/null; wait $R 2>/dev/null
+SESSION
+dbus-run-session -- sh session.sh '%[5]s'
+true
+`, guestDir, addr, port, testUser, testPassword, colordepth)
+}
+
+// TestRemminaVideoPath: the video path each of Remmina's color depths
+// gets from the host. AVC420 smears colored text and thin lines (4:2:0);
+// the planar and bitmap paths are lossless.
+func TestRemminaVideoPath(t *testing.T) {
+	addr := requireVM(t)
+	for _, tt := range []struct{ name, colordepth, path string }{
+		{"Automatic", "99", "avc420"},
+		{"GFX AVC444", "66", "avc420"},
+		{"GFX AVC420", "65", "avc420"},
+		{"GFX RFX", "64", "planar"},
+		{"GFX RFX Progressive", "63", "planar"},
+		{"RemoteFX", "0", "bitmaps"},
+		{"True color", "32", "bitmaps"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := logDir(t)
+			parts := host.Parts{Screen: &host.PatternScreen{}, Input: &host.RecordingInjector{}}
+			logPath := filepath.Join(dir, "mardp.log")
+			port := serveHost(t, addr, parts, host.Options{}, logPath)
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+			defer cancel()
+			out, err := vm(ctx, "sh", remminaPathScript(addr, port, tt.colordepth))
+			if _, perr := vm(ctx, "pull", guestDir+"/remmina.log", filepath.Join(dir, "remmina.log")); perr != nil {
+				t.Logf("pulling remmina.log: %v", perr)
+			}
+			if err != nil {
+				t.Fatalf("the guest's script: %v\n%s", err, out)
+			}
+			mlog, _ := os.ReadFile(logPath) // written by the test itself
+			got := ""
+			for l := range strings.Lines(string(mlog)) {
+				if strings.Contains(l, "session opened") || strings.Contains(l, "graphics pipeline ready") {
+					t.Logf("mardp: %s", strings.TrimSpace(l))
+				}
+				switch {
+				case strings.Contains(l, "graphicsPipeline=false"):
+					got = "bitmaps"
+				case strings.Contains(l, "avc420=true"):
+					got = "avc420"
+				case strings.Contains(l, "avc420=false"):
+					got = "planar"
+				}
+			}
+			if got != tt.path {
+				t.Errorf("the video path is %q, want %q", got, tt.path)
+			}
+		})
+	}
+}

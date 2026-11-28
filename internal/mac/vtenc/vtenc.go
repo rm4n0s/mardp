@@ -222,6 +222,11 @@ type Encoder struct {
 	closeMu   sync.Mutex
 	closed    bool
 	closeOnce sync.Once
+	// repeating counts the repeats in flight (refineTick). One is added
+	// under closeMu while the encoder is open, and none is held under a
+	// lock, since the frame a repeat encodes may call the setters before
+	// it returns; Close waits for them before the session ends.
+	repeating sync.WaitGroup
 
 	frames, keys, dropped, failed, repeats atomic.Int64
 
@@ -331,6 +336,7 @@ func (e *Encoder) Close() {
 	e.closeMu.Lock()
 	e.closed = true
 	e.closeMu.Unlock()
+	e.repeating.Wait()
 	e.closeOnce.Do(e.s.close)
 }
 

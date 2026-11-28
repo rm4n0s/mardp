@@ -337,3 +337,59 @@ func TestNoRefine(t *testing.T) {
 		t.Errorf("started %d times", *starts)
 	}
 }
+
+// TestRepeatCallsBack: the frame a repeat encodes may come out before the
+// repeat returns, and the frame function may call the setters from another
+// thread, as the H.264 path does (a session at 2560 by 1440 froze so, and
+// its end with it). The setters do not wait for the repeat, and Close waits
+// for it before it ends the session.
+func TestRepeatCallsBack(t *testing.T) {
+	e, f, _, clock, _ := refining(t, Options{})
+	f.picture()
+	e.deliver(frameOf(20_000, false, false))
+	if !e.refineTick() {
+		t.Fatal("the tick that saw the picture ended the sharpening")
+	}
+	closed := make(chan struct{})
+	f.onRepeat = func() {
+		f.onRepeat = nil
+		done := make(chan error, 1)
+		go func() {
+			e.SetSkip(false)
+			e.ForceKeyFrame()
+			done <- e.SetBitrate(4_000_000)
+		}()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Error(err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Error("the setters wait for the repeat")
+			return
+		}
+		go func() { e.Close(); close(closed) }()
+		select {
+		case <-closed:
+			t.Error("Close did not wait for the repeat")
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+	done := make(chan int, 1)
+	go func() { done <- ticks(e, clock, 1) }()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the repeat does not return")
+	}
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close does not return after the repeat")
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.closed != 1 || f.repeats != 1 {
+		t.Errorf("closed %d times, %d repeats", f.closed, f.repeats)
+	}
+}

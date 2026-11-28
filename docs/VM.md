@@ -28,6 +28,8 @@ Neither `utmctl` nor `osascript` asked for the Automation permission on this Mac
 
 `scripts/vm.sh` wraps `utmctl`: `start`, `stop [--force]`, `status`, `exec <cmd...>`, `sh '<script>'`, `push`, `pull`, `address`, `host-address`. `start` remembers (in `build/vm/started-by-vm-sh`) that it started the machine, and `stop` stops only a machine `vm.sh` started, so a run leaves the machine as it found it.
 
+The `mardp_freerdp` tests can run on the owner's Fedora laptop instead, over SSH, when the owner allows it (SPEC D16, §15.3): `MARDP_GUEST_SSH=ssh://user@host:port go test -tags mardp_freerdp -run ... ./cmd/mardp`. Not the Remmina tests.
+
 Every command passes `--hide`, so UTM's main window does not come to the front; a running machine still has its display window.
 
 ## Notes

@@ -1045,3 +1045,20 @@ The owner: "write a tutorial with images on how to setup it on fresh macos".
   - `TestRemmina` with both choices: 19.6 s of the tone each, no window of 10 ms that is anything else, the clipboard both ways.
 - **Not in it:** pictures of macOS's own questions and of System Settings (Screen Recording, Accessibility, incoming connections). This session cannot picture the Mac's screen, and those windows would show the owner's own list of apps; the steps say in words what they show. The Linux computer's side shows Remmina on Fedora with the English (US) labels ("Color depth").
 - **Not proved:** the installer's steps were not run again on a Mac without the tools; steps 1 to 4 repeat the README's, written and checked in "1.0.1 A guide for a new Mac".
+
+## 1.0.9 The dull picture, and a frozen reconnect (2026-11-28)
+
+The owner: "check why the image from mardp looks dull . Also you can use my linux laptop using this ssh , to test the image and sound".
+
+- **Cause of the dull picture:** H.264 as mardp sends it (AVC420) keeps the colour of every second pixel in each direction (4:2:0), so colour bleeds out of small coloured letters and one-pixel lines, which look washed out. The colours themselves are right: flat patches come back within 10 levels on every path, so the range and the matrix (BT.709, full range) are not the fault. Measured on the owner's laptop, FreeRDP 3.33.1 at 2560×1440 (SPEC §9.3): coloured text 22 dB with AVC420 against 47 to 64 dB without loss, one-pixel lines 12 dB with 77 % of their saturation against 99 dB with all of it. The fix is AVC444 (M7) or sending still areas without loss; the owner decides. Until then Remmina's **GFX RFX (32 bpp)** gets the lossless planar path (README, troubleshooting).
+- **Cause of the frozen reconnect**, found while measuring: the encoder's refinement held its close lock while it encoded the repeat of a still frame; VideoToolbox's callback for that frame reached the host's flow, which set the skip flag and needed the same lock. The session froze, the capture's stop waited forever, and the next connection hung on "replacing the open session". Seen in a goroutine dump of mardp on the laptop's second session.
+- **Built:**
+  - `internal/mac/vtenc`: the repeat is encoded under neither lock; `Close` waits for a repeat in flight (`repeating`) before it ends the session.
+  - `cmd/mardp`: `MARDP_GUEST_SSH=ssh://user@host:port` runs the `mardp_freerdp` tests on a Linux machine over SSH instead of the UTM machine (SPEC D16, §15.3). `TestFreeRDPColors` (twelve sRGB patches through each path), `TestFreeRDPDetail` (coloured text, lines, a gradient and noise at the screen's size, compared with the picture drawn, in dB), `TestRemminaVideoPath` (the path each of Remmina's colour depths gets). `scripts/colors.swift` draws the pictures on the Mac and writes the reference.
+  - README (two troubleshooting rows), SPEC §9.3, D16, §15.3, docs/VM.md, CLAUDE.md.
+- **Proved:**
+  - `TestRepeatCallsBack`: a repeat whose callback sets the skip flag, forces a key frame and sets the bitrate; they return, and a `Close` started meanwhile waits for the repeat. It hung before the fix.
+  - `TestFreeRDPDetail` on the laptop: three sessions at 2560×1440 one after another, each closed within 20 ms of the client leaving; mardp stopped within a second; nothing left running on the laptop or the Mac. The pictures were looked at: the bleeding of AVC420 around coloured letters is plain beside the reference.
+  - `TestFreeRDPSound` and `TestFreeRDPRealSound` on the laptop: the tone as PCM and AAC, 8.3 s each with no 10 ms window that is anything else; the Mac's real sound (afplay) on the bitmap and the H.264 paths, 3.9 of 4 s of the tone at its level.
+  - `TestRemminaVideoPath` in the test machine (the laptop has no Remmina package): Automatic, GFX AVC444, GFX AVC420 → AVC420; GFX RFX, GFX RFX Progressive → planar; RemoteFX, True colour → bitmaps.
+- **Not proved:** the owner's own Remmina with GFX RFX by eye.

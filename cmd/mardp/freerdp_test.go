@@ -26,6 +26,7 @@ import (
 	"image"
 	"image/png"
 	"net"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -39,9 +40,19 @@ import (
 	"github.com/rm4n0s/mardp/internal/config"
 )
 
+// guestSSHEnv names a Linux computer that runs the guest's scripts over
+// SSH instead of the test machine, as ssh://user@host:port: one with
+// FreeRDP, Xvfb, xdotool, ImageMagick, ffmpeg and PipeWire, reached with a
+// key (BatchMode). The scripts work in folders of their own under /tmp.
+const guestSSHEnv = "MARDP_GUEST_SSH"
+
 // vm runs scripts/vm.sh with args, in a process group of its own that is
-// killed when ctx ends, and returns what it printed.
+// killed when ctx ends, and returns what it printed. With $MARDP_GUEST_SSH
+// it does the same over SSH (sshGuest).
 func vm(ctx context.Context, args ...string) (string, error) {
+	if g := os.Getenv(guestSSHEnv); g != "" {
+		return sshGuest(ctx, g, args...)
+	}
 	cmd := exec.CommandContext(ctx, filepath.Join("..", "..", "scripts", "vm.sh"), args...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
@@ -49,6 +60,59 @@ func vm(ctx context.Context, args ...string) (string, error) {
 	cmd.Stdout, cmd.Stderr = &out, &out
 	err := cmd.Run()
 	return out.String(), err
+}
+
+// sshGuest does what vm.sh does with args (status, host-address, sh, pull,
+// push) on the computer that guest names (guestSSHEnv).
+func sshGuest(ctx context.Context, guest string, args ...string) (string, error) {
+	u, err := url.Parse(guest)
+	if err != nil || u.Scheme != "ssh" || u.User == nil || u.Hostname() == "" {
+		return "", errors.New("TestGuestInvalid", "not ssh://user@host:port", "guest", guest, "err", err)
+	}
+	port := u.Port()
+	if port == "" {
+		port = "22"
+	}
+	dest := u.User.Username() + "@" + u.Hostname()
+	opts := []string{"-o", "BatchMode=yes", "-o", "ConnectTimeout=10"}
+	run := func(stdin string, name string, a ...string) (string, error) {
+		cmd := exec.CommandContext(ctx, name, a...)
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+		cmd.Stdin = strings.NewReader(stdin)
+		var out bytes.Buffer
+		cmd.Stdout, cmd.Stderr = &out, &out
+		err := cmd.Run()
+		return out.String(), err
+	}
+	ssh := func(stdin string, a ...string) (string, error) {
+		return run(stdin, "ssh", append(append(append([]string{}, opts...), "-p", port, dest), a...)...)
+	}
+	scp := func(from, to string) (string, error) {
+		return run("", "scp", append(append([]string{"-q"}, opts...), "-P", port, from, to)...)
+	}
+	switch {
+	case len(args) == 1 && args[0] == "status":
+		if _, err := ssh("", "true"); err != nil {
+			return "stopped\n", nil
+		}
+		return "started\n", nil
+	case len(args) == 1 && args[0] == "host-address":
+		// The Mac's address on the way to the guest; UDP sends nothing.
+		c, err := net.Dial("udp", net.JoinHostPort(u.Hostname(), port))
+		if err != nil {
+			return "", err
+		}
+		defer func() { _ = c.Close() }() // sent nothing
+		return c.LocalAddr().(*net.UDPAddr).IP.String() + "\n", nil
+	case len(args) == 2 && args[0] == "sh":
+		return ssh(args[1], "/bin/sh", "-s")
+	case len(args) == 3 && args[0] == "pull":
+		return scp(dest+":"+args[1], args[2])
+	case len(args) == 3 && args[0] == "push":
+		return scp(args[1], dest+":"+args[2])
+	}
+	return "", errors.New("TestGuestCommandUnknown", "not a vm.sh command for an SSH guest", "args", args)
 }
 
 // requireVM skips the test when the test machine is not running, and

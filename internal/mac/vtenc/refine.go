@@ -194,13 +194,14 @@ func (e *Encoder) refine() {
 // it again), there is no picture, or the encoder is closed.
 func (e *Encoder) refineTick() bool {
 	r := &e.ref
-	// Close frees the session: it is not used after closed is set.
+	// Close frees the session: it is not used after closed is set, and
+	// Close waits for the repeat that started before.
 	e.closeMu.Lock()
-	defer e.closeMu.Unlock()
 	r.mu.Lock()
 	if e.closed {
 		r.running = false
 		r.mu.Unlock()
+		e.closeMu.Unlock()
 		return false
 	}
 	if c := e.s.captured(); c != r.seen {
@@ -208,16 +209,23 @@ func (e *Encoder) refineTick() bool {
 		r.seen = c
 		r.quiet, r.repeats = 0, 0
 		r.mu.Unlock()
+		e.closeMu.Unlock()
 		return true
 	}
 	if r.quiet >= quietRepeats && r.spare() || r.repeats >= r.most {
 		r.running = false
 		r.mu.Unlock()
+		e.closeMu.Unlock()
 		return false
 	}
 	r.mu.Unlock()
-	// Not under r.mu: the frame may come out before repeat returns.
+	e.repeating.Add(1)
+	e.closeMu.Unlock()
+	// Under neither lock: the frame may come out before repeat returns,
+	// and the frame function may call the setters (SetSkip from the H.264
+	// path), which take closeMu.
 	st := e.s.repeat()
+	e.repeating.Done()
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	switch st {
