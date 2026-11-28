@@ -89,6 +89,16 @@ func trayMenuIs(t *testing.T, ts *gluttertest.Tester, fd *gluttertest.FakeDeskto
 	settle(t, ts, "the menu "+strings.Join(want, " | "), func() bool { return slices.Equal(fd.TrayMenu(), want) })
 }
 
+// iconChanges waits until the menu-bar icon is no longer old. The icon
+// reaches the bus apart from the menu, so a new menu does not mean a new icon.
+func iconChanges(t *testing.T, ts *gluttertest.Tester, fd *gluttertest.FakeDesktop, when string, old any) {
+	t.Helper()
+	settle(t, ts, "the icon to change "+when, func() bool {
+		icon := fd.TrayProperty("IconPixmap")
+		return icon != nil && !reflect.DeepEqual(icon, old)
+	})
+}
+
 // TestTrayInWindow: the icon's menu follows the server, and its items do
 // what they say.
 func TestTrayInWindow(t *testing.T) {
@@ -108,17 +118,14 @@ func TestTrayInWindow(t *testing.T) {
 	if !shows(ts, TextListening) {
 		t.Error("the window does not show the server listening")
 	}
+	// The icon is set apart from the menu, by the tray's own goroutine: wait for it too.
+	iconChanges(t, ts, fd, "when the server started", stopped)
 	listening := fd.TrayProperty("IconPixmap")
-	if reflect.DeepEqual(stopped, listening) {
-		t.Error("the icon did not change when the server started")
-	}
 
 	b.set(func(st *Status) { st.Server, st.Session = ServerConnected, testSession() })
 	ts.Pump(PollInterval)
 	trayMenuIs(t, ts, fd, TextConnected, "-", TextStop, TextDisconnect, "-", TextShowWindow, TextQuit)
-	if reflect.DeepEqual(listening, fd.TrayProperty("IconPixmap")) {
-		t.Error("the icon did not change when a client connected")
-	}
+	iconChanges(t, ts, fd, "when a client connected", listening)
 	fd.ClickTrayMenuItem(TextDisconnect)
 	trayMenuIs(t, ts, fd, TextListening, "-", TextStop, "-", TextShowWindow, TextQuit)
 	b.mu.Lock()
