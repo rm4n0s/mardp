@@ -1,0 +1,14 @@
+# mardp for Soft (github.com/rm4n0s/soft), which installs and updates Go applications and puts
+# them in the desktop's menu: on a Mac, an app in ~/Applications with this icon. The picture is
+# drawn by go run ./scripts/icon packaging/mardp-1024.png. scripts/install.sh still makes the
+# signed app of the README.
+
+[[app]]
+cmd        = "./cmd/mardp"
+name       = "mardp"
+comment    = "Let RDP clients such as Remmina see, control and hear this Mac"
+categories = ["Network", "RemoteAccess"]
+keywords   = ["rdp", "remote desktop", "remmina", "server", "screen sharing"]
+id         = "io.github.rm4n0s.mardp"
+icon       = "packaging/mardp-1024.png"
+platforms  = ["macos"]
