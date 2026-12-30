@@ -2,6 +2,7 @@ package rdp
 
 import (
 	"sync"
+	"time"
 
 	"github.com/rm4n0s/errors"
 
@@ -17,6 +18,10 @@ const TagClipboardUnavailable = "ClipboardUnavailable"
 // UTF-8: longer text is not offered to the client, and a longer text of
 // the client's is cut by the limit of a channel message.
 const ClipboardMaxText = channelMaxMessage / 4
+
+// A client that loses the clipboard owner may never answer. Bound the
+// wait so that later copies do not depend on that answer forever.
+const clipboardRequestTimeout = 5 * time.Second
 
 // ClipboardHandler is the app's end of the text clipboard (SPEC §10.6).
 // Its methods are called on the session's reading goroutine, one at a
@@ -44,12 +49,18 @@ type Clipboard struct {
 	long bool
 	// ready says the client's first Format List came, which ends the
 	// channel's setup; offer is an Offer made before, to send then.
-	ready bool
-	offer *bool
-	// asked says a Format Data Request of the server's waits for its
-	// response; again, that the client announced new text meanwhile.
-	asked, again bool
-	buf          wire.Writer
+	ready   bool
+	offer   *bool
+	pending *clipboardRequest
+	buf     wire.Writer
+}
+
+// Format Data Responses have no request ID. Keep one request at a time
+// and remember only the most recent change while waiting for its reply.
+type clipboardRequest struct {
+	timer *time.Timer
+	stale bool // the client announced another clipboard
+	again bool // that clipboard has text
 }
 
 // Clipboard returns the session's clipboard.
@@ -165,11 +176,13 @@ func (c *Clipboard) receive(msg []byte) error {
 	return nil
 }
 
-// reply sends the PDU in c.buf; c.mu is held.
-func (c *Clipboard) reply(what string) {
+// reply reports whether the PDU in c.buf was queued; c.mu is held.
+func (c *Clipboard) reply(what string) bool {
 	if err := c.s.sendChannel(queueControl, c.ch, c.buf.Bytes()); err != nil {
 		c.s.c.log.Debug("a clipboard PDU was not sent", "pdu", what, "err", err)
+		return false
 	}
+	return true
 }
 
 // clientFormats takes the client's Format List: the client's user copied
@@ -199,41 +212,73 @@ func (c *Clipboard) clientFormats(p cliprdr.PDU) {
 	for _, f := range formats {
 		text = text || f.ID == cliprdr.FormatUnicodeText
 	}
-	if !text || c.handler == nil {
+	if c.pending != nil {
+		c.pending.stale = true
+		c.pending.again = text && c.handler != nil
 		return
 	}
-	if c.asked {
-		c.again = true // the answer on its way is of the text before
-		return
+	if text && c.handler != nil {
+		c.ask()
 	}
-	c.ask()
 }
 
 // ask sends the Format Data Request for the client's text; c.mu is held.
 func (c *Clipboard) ask() {
 	c.buf.Reset()
 	cliprdr.AppendFormatDataRequest(&c.buf, cliprdr.FormatUnicodeText)
-	c.reply("Format Data Request")
-	c.asked, c.again = true, false
+	if !c.reply("Format Data Request") {
+		return
+	}
+	req := &clipboardRequest{}
+	c.pending = req
+	req.timer = time.AfterFunc(clipboardRequestTimeout, func() {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if c.pending != req {
+			return // the answer or session end won the race
+		}
+		c.s.c.log.Debug("the client's clipboard request timed out", "again", req.again)
+		c.finishRequest()
+	})
+}
+
+// finishRequest retires the request on either a response or a timeout.
+// Only a newer copy calls for another request. c.mu is held.
+func (c *Clipboard) finishRequest() {
+	req := c.pending
+	req.timer.Stop()
+	c.pending = nil
+	if req.again && c.handler != nil {
+		c.ask()
+	}
+}
+
+// stopClipboard cancels any outstanding request when the session ends.
+func (s *Session) stopClipboard() {
+	c := &s.clipboard
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.pending != nil {
+		c.pending.timer.Stop()
+		c.pending = nil
+	}
 }
 
 // clientText takes the client's Format Data Response: the text it copied.
 func (c *Clipboard) clientText(p cliprdr.PDU) {
 	c.mu.Lock()
-	if !c.asked {
+	req := c.pending
+	if req == nil {
 		c.mu.Unlock()
 		c.s.c.log.Debug("a clipboard Format Data Response nobody asked for ignored", "length", len(p.Data))
 		return
 	}
-	c.asked = false
 	h := c.handler
-	if c.again {
-		// The client copied again since: this text is old.
-		c.ask()
-		c.mu.Unlock()
+	c.finishRequest()
+	c.mu.Unlock()
+	if req.stale {
 		return
 	}
-	c.mu.Unlock()
 	if p.Flags&cliprdr.FlagResponseOK == 0 {
 		c.s.c.log.Debug("the client did not give its clipboard's text", "flags", p.Flags)
 		return

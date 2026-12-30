@@ -626,6 +626,7 @@ func (c *conn) runSession(ctx context.Context, s *Session, h Handler, o *openSes
 	}
 	err := c.readSession(s)
 	s.end()
+	s.stopClipboard()
 	s.stopDVC()
 	cancel()
 	// What is still queued is dropped; a write the client does not read

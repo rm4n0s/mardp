@@ -3,10 +3,13 @@ package rdp
 import (
 	"bytes"
 	"context"
+	"io"
+	"log/slog"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/rm4n0s/mardp/rdp/internal/cliprdr"
@@ -209,6 +212,85 @@ func TestClipboardCopiesTwice(t *testing.T) {
 	}
 	if got := h.next(t); got != "second" {
 		t.Errorf("the app got %q, want the second text alone", got)
+	}
+}
+
+// A newer list without text supersedes both the pending answer and any
+// text announced since the request.
+func TestClipboardTextReplaced(t *testing.T) {
+	_, s, cb, ctx := clipSession(t, rdptest.ClipboardOptions{})
+	h := newClip()
+	s.Clipboard().SetHandler(h)
+	for i, formats := range [][]cliprdr.Format{textFormats, textFormats, nil} {
+		if err := cb.SendFormats(ctx, formats); err != nil {
+			t.Fatal(err)
+		}
+		readClip(t, ctx, cb, cliprdr.MsgFormatListResponse)
+		if i == 0 {
+			readClip(t, ctx, cb, cliprdr.MsgFormatDataRequest)
+		}
+	}
+	if err := cb.SendText(ctx, "superseded"); err != nil {
+		t.Fatal(err)
+	}
+	if err := cb.Copy(ctx, "fresh"); err != nil {
+		t.Fatal(err)
+	}
+	if got := h.next(t); got != "fresh" {
+		t.Errorf("the app got %q, want only fresh text", got)
+	}
+}
+
+// TestClipboardRequestRecovery: a request that never reaches the client,
+// or one the client never answers, must not stall the next copy.
+func TestClipboardRequestRecovery(t *testing.T) {
+	for _, tt := range []struct {
+		name          string
+		full          bool
+		before, after time.Duration
+	}{
+		{"request could not be queued", true, 0, 0},
+		{"new copy before timeout", false, time.Second, clipboardRequestTimeout},
+		{"new copy after timeout", false, clipboardRequestTimeout + time.Second, 0},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				// Leave the writer stopped so we can fill and drain the queue.
+				wr := newWriter(io.Discard, func(error) {})
+				s := &Session{c: &conn{log: slog.New(slog.DiscardHandler)}, wr: wr}
+				h := newClip()
+				c := &Clipboard{s: s, ch: &staticChannel{id: 1004}, handler: h, long: true}
+				w := wire.NewWriter(nil)
+				cliprdr.AppendFormatList(&w, textFormats, true)
+				announce := func() {
+					t.Helper()
+					if err := c.receive(w.Bytes()); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if tt.full {
+					// Only the Format List Response fits.
+					for range controlDepth - 1 {
+						mark(t, wr, queueControl, 1)
+					}
+				}
+				announce()
+				for len(wr.queued[queueControl]) > 0 {
+					wr.free[queueControl] <- <-wr.queued[queueControl]
+				}
+				time.Sleep(tt.before)
+				announce()
+				time.Sleep(tt.after)
+				synctest.Wait()
+				if n := wr.pending(queueControl); n != 2 {
+					t.Fatalf("queued %d packets for the next copy, want a Format List Response and a Format Data Request", n)
+				}
+				c.clientText(cliprdr.PDU{Flags: cliprdr.FlagResponseOK, Data: cliprdr.EncodeText(nil, "latest")})
+				if !slices.Equal(h.copied, []string{"latest"}) {
+					t.Errorf("the app got %q", h.copied)
+				}
+			})
+		})
 	}
 }
 
